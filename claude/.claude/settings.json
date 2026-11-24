@@ -12,7 +12,6 @@
     ],
     "defaultMode": "auto"
   },
-  "model": "opus[1m]",
   "hooks": {
     "PostToolUse": [
       {
@@ -60,7 +59,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $HOME/.local/lib/node_modules/billion-context/dist/claude-native-bootstrap.js"
+            "command": "node /home/gray/.local/lib/node_modules/billion-context/dist/claude-native-bootstrap.js"
           }
         ]
       },
@@ -208,7 +207,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node $HOME/.local/lib/node_modules/billion-context/dist/claude-subagent-hook.js"
+            "command": "node /home/gray/.local/lib/node_modules/billion-context/dist/claude-subagent-hook.js"
           }
         ]
       }
@@ -279,5 +278,11 @@
   "advisorModel": "claude-fable-5-2",
   "tui": "default",
   "skipDangerousModePermissionPrompt": true,
-  "agentPushNotifEnabled": true
+  "agentPushNotifEnabled": true,
+  "modelSettings": {
+    "claude-fable-5-2": {
+      "effortLevel": "high"
+    }
+  },
+  "switchModelsOnFlag": false
 }
