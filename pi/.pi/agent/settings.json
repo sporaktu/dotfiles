@@ -24,5 +24,15 @@
   ],
   "extensions": [
     "-builtin:mcp"
-  ]
+  ],
+  "defaultProvider": "anthropic",
+  "defaultModel": "claude-opus-5-5",
+  "quietStartup": true,
+  "defaultProjectTrust": "always",
+  "modelThinkingLevels": {
+    "anthropic/claude-opus-5-5": "high",
+    "anthropic/claude-fable-5-2": "medium",
+    "anthropic/claude-haiku-5-5": "xhigh",
+    "anthropic/claude-sonnet-5-5": "high"
+  }
 }
