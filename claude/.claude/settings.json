@@ -443,5 +443,6 @@
       "effortLevel": "high"
     }
   },
-  "switchModelsOnFlag": false
+  "switchModelsOnFlag": false,
+  "theme": "custom:orca"
 }
