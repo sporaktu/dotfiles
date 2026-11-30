@@ -44,5 +44,7 @@
     "anthropic/claude-sonnet-4-6": "medium",
     "anthropic/claude-sonnet-5": "medium",
     "anthropic/claude-sonnet-5-5": "medium"
-  }
+  },
+  "defaultProvider": "foundry-claude",
+  "defaultModel": "claude-opus-5-5"
 }
