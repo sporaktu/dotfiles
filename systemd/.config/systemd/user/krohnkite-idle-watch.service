@@ -1,0 +1,15 @@
+[Unit]
+Description=Reload Krohnkite (KWin tiling script) when the machine is idle
+Documentation=file:%h/.config/scripts/krohnkite-idle-watch.sh
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.config/scripts/krohnkite-idle-watch.sh
+Restart=on-failure
+RestartSec=30s
+Nice=10
+
+[Install]
+WantedBy=graphical-session.target
