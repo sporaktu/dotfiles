@@ -1,6 +1,6 @@
 {
-  "provider": "anthropic",
-  "model": "claude-fable-5",
+  "provider": "openrouter",
+  "model": "anthropic/claude-fable-5.2",
   "maxDimension": 1568,
   "jpegQuality": 85,
   "defaultReasoningEffort": "off",
