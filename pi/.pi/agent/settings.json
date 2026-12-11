@@ -35,5 +35,6 @@
     "anthropic/claude-haiku-5-5": "xhigh",
     "anthropic/claude-sonnet-5-5": "high"
   },
-  "steeringMode": "all"
+  "steeringMode": "all",
+  "radiusIntroShown": true
 }
