@@ -20,7 +20,8 @@
     "npm:pi-fabric",
     "npm:@agimon-ai/po-ui",
     "git:github.com/obra/superpowers",
-    "npm:pi-goal-x"
+    "npm:pi-goal-x",
+    "npm:@gotgenes/pi-anthropic-auth"
   ],
   "extensions": [
     "-builtin:mcp"
