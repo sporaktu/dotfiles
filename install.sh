@@ -24,6 +24,42 @@ install_mac() {
   brew install asmvik/formulae/yabai asmvik/formulae/skhd FelixKratz/formulae/sketchybar
   brew install --cask kitty ghostty
   brew install --cask font-meslo-lg-nerd-font font-caskaydia-cove-nerd-font
+  install_orca_mac
+}
+
+# Orca IDE (stablyai/orca) is not in Homebrew: the "orca" cask is plotly's
+# chart renderer, disabled for failing Gatekeeper. Pin a release and verify it;
+# Orca updates itself afterwards. When bumping, hash the new DMGs (their sha512
+# is also listed in the release's latest-mac.yml).
+install_orca_mac() {
+  local version=1.4.316 arch sha256 tmp mnt
+  if [[ -d /Applications/Orca.app ]]; then
+    return 0
+  fi
+  case "$(uname -m)" in
+    arm64)
+      arch=arm64
+      sha256=7552848ce720d177cd97cecf90e98758c32971369207af55f8ea0e77c54c02e9
+      ;;
+    x86_64)
+      arch=x64
+      sha256=46f7e28e412c513c13dbad734dd075b9ef4f67906b85c73123abcade54000e03
+      ;;
+    *)
+      echo "No pinned Orca build for $(uname -m)" >&2
+      return 1
+      ;;
+  esac
+  tmp="$(mktemp -d)"
+  curl -fsSL -o "$tmp/orca.dmg" \
+    "https://github.com/stablyai/orca/releases/download/v$version/orca-macos-$arch.dmg"
+  echo "$sha256  $tmp/orca.dmg" | shasum -a 256 --check --quiet
+  mnt="$tmp/mnt"
+  hdiutil attach -nobrowse -noverify -quiet -mountpoint "$mnt" "$tmp/orca.dmg"
+  ditto "$mnt/Orca.app" /Applications/Orca.app
+  hdiutil detach -quiet "$mnt"
+  spctl --assess --type execute /Applications/Orca.app
+  rm -rf "$tmp"
 }
 
 # tuios has no apt package. Pin a release and verify it before it reaches sudo;
