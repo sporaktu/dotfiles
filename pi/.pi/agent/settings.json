@@ -27,14 +27,18 @@
   ],
   "defaultProvider": "anthropic",
   "defaultModel": "claude-opus-5-5",
+  "followUpMode": "all",
+  "steeringMode": "all",
   "quietStartup": true,
   "defaultProjectTrust": "always",
+  "warnings": {
+    "anthropicExtraUsage": false
+  },
   "modelThinkingLevels": {
-    "anthropic/claude-opus-5-5": "high",
+    "anthropic/claude-opus-5-5": "medium",
     "anthropic/claude-fable-5-2": "medium",
     "anthropic/claude-haiku-5-5": "xhigh",
     "anthropic/claude-sonnet-5-5": "high"
   },
-  "steeringMode": "all",
   "radiusIntroShown": true
 }
