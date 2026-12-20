@@ -1,0 +1,13 @@
+{
+    "KPlugin": {
+        "Id": "com.gray.sysmon",
+        "Name": "System Resources",
+        "Description": "CPU, memory, GPU, network and peripheral batteries, with the top consumers on hover",
+        "Icon": "utilities-system-monitor",
+        "Category": "System Information",
+        "Version": "1.0",
+        "License": "MIT"
+    },
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

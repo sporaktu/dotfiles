@@ -37,3 +37,6 @@ claude/.claude/skills/backup-check/MACHINE-SNAPSHOT.md
 # Nix build output symlinks
 /result
 /result-*
+
+# pi project-local runtime state (mesh state, MCP cache)
+/.pi/

@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Print the Pulsar mouse battery as JSON. Read-only: sends the one
+CMD_POWER query (0x04) the mainline hid-pulsar driver sends, nothing else.
+Output: {"ok": true, "level": 64, "charging": false, "mv": 3912, "name": "..."}
+     or {"ok": false, "why": "..."}"""
+import fcntl, glob, json, os, select, time
+
+VENDOR = "00003554"
+LEN = 17
+
+
+def find():
+    for path in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            ue = dict(l.split("=", 1) for l in open(path + "/device/uevent").read().splitlines() if "=" in l)
+        except OSError:
+            continue
+        if ue.get("HID_ID", "").split(":")[1:2] != [VENDOR]:
+            continue
+        if not ue.get("HID_PHYS", "").endswith("/input1"):
+            continue
+        return "/dev/" + os.path.basename(path), ue.get("HID_NAME", "Mouse")
+    return None, None
+
+
+def checksum(buf):
+    return (0x55 - sum(buf[:-1])) & 0xFF
+
+
+def main():
+    dev, name = find()
+    if not dev:
+        return {"ok": False, "why": "not connected"}
+    name = name.replace("pulsar ", "Pulsar ")
+    try:
+        fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
+    except OSError as e:
+        return {"ok": False, "why": e.strerror, "name": name}
+    try:
+        req = bytearray(LEN)
+        req[0], req[1] = 0x08, 0x04
+        req[-1] = checksum(req)
+        while select.select([fd], [], [], 0)[0]:  # drain stale reports
+            os.read(fd, 64)
+        # The device only listens to control transfers: HIDIOCSOUTPUT(len)
+        fcntl.ioctl(fd, (3 << 30) | (LEN << 16) | (ord("H") << 8) | 0x0B, bytes(req))
+        end = time.monotonic() + 0.5
+        while time.monotonic() < end:
+            if not select.select([fd], [], [], max(0, end - time.monotonic()))[0]:
+                break
+            r = os.read(fd, 64)
+            if len(r) >= LEN and r[0] == 0x08 and r[1] == 0x04:
+                if r[LEN - 1] != checksum(r[:LEN]) or r[6] > 100 or r[7] > 1:
+                    return {"ok": False, "why": "asleep or out of range", "name": name}
+                return {"ok": True, "level": r[6], "charging": r[7] == 1, "mv": (r[8] << 8) | r[9], "name": name}
+        return {"ok": False, "why": "no answer", "name": name}
+    except OSError as e:
+        return {"ok": False, "why": e.strerror, "name": name}
+    finally:
+        os.close(fd)
+
+
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "sysmon-mouse-battery.json")
+
+if __name__ == "__main__":
+    out = main()
+    if not out["ok"] and out.get("name"):      # one retry: the mouse may have been waking
+        time.sleep(0.3)
+        out = main()
+    if out["ok"]:
+        out["at"] = int(time.time())
+        try:
+            with open(CACHE, "w") as f:
+                json.dump(out, f)
+        except OSError:
+            pass
+    else:                                       # hand back the last good reading too
+        try:
+            out["last"] = json.load(open(CACHE))
+        except (OSError, ValueError):
+            pass
+    print(json.dumps(out))
