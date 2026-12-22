@@ -1,6 +1,6 @@
 {
   "env": {
-    "ANTHROPIC_BASE_URL": "http://127.0.0.1:18792/bili/https://api.anthropic.com",
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:18793/bili/https://api.anthropic.com",
     "DISABLE_AUTO_COMPACT": "1",
     "PLAYWRIGHT_MCP_HEADLESS": "true",
     "PLAYWRIGHT_MCP_CONFIG": "/home/gray/.config/agent-browsers/playwright-mcp.json"
