@@ -4,40 +4,10 @@
 let warnedBadEndpoint = false
 // Pi awaits handlers; deliver asynchronously with bounded pending state to avoid blocking turns.
 const HOOK_POST_TIMEOUT_MS = 1000
-const MAX_CACHED_TOOL_INPUTS = 64
-const MAX_CACHED_TOOL_INPUT_BYTES = 262144
-const MAX_COMPLETED_TOOL_RESULTS = 128
-const toolInputsByCallId = new Map<string, { value: unknown; bytes: number }>()
-let cachedToolInputBytes = 0
-const completedToolResultCallIds = new Set<string>()
-
-function estimateJsonBytes(value: unknown): number {
-  try {
-    return Buffer.byteLength(JSON.stringify(value) ?? '')
-  } catch {
-    return MAX_CACHED_TOOL_INPUT_BYTES + 1
-  }
-}
-
-function clearToolCallInputState(): void {
-  toolInputsByCallId.clear()
-  cachedToolInputBytes = 0
-  completedToolResultCallIds.clear()
-}
-
-const MAX_ORDERED_POSTS = 64
-const MAX_ORDERED_POST_BYTES = 262144
-const MAX_FINAL_POSTS = 16
-const COALESCABLE_ORDERED_EVENTS = new Set(['subagents_update', 'message_end', 'tool_execution_start'])
-const CRITICAL_ORDERED_EVENTS = new Set(['agent_end', 'tool_approval_requested', 'tool_approval_resolved', 'plan_review_requested', 'plan_review_resolved', 'ui_prompt_start', 'ui_prompt_end'])
-type HookPost = { hookEventName: string; extra: Record<string, unknown>; metadata: Record<string, unknown>; ompRuntime: boolean; revision: number; attempts: number; delivered: boolean; final?: boolean; fromOrdered?: boolean; bytes?: number }
-type HookPostQueue = { activePost: HookPost | null; pendingPost: HookPost | null; latestPost: HookPost | null; finalPosts: HookPost[]; orderedPosts?: HookPost[]; orderedBytes?: number; pluginToolHooksWanted?: boolean; drain?: () => void; finalRetryTimer: ReturnType<typeof setTimeout> | null; postRevision: number; retryTimer: ReturnType<typeof setTimeout> | null }
+type HookPost = { hookEventName: string; extra: Record<string, unknown>; metadata: Record<string, unknown>; ompRuntime: boolean; revision: number; attempts: number; delivered: boolean; final?: boolean }
+type HookPostQueue = { activePost: HookPost | null; pendingPost: HookPost | null; latestPost: HookPost | null; finalPosts: HookPost[]; finalRetryTimer: ReturnType<typeof setTimeout> | null; postRevision: number; retryTimer: ReturnType<typeof setTimeout> | null }
 declare global { var __orcaPiStatusPostQueue: HookPostQueue | undefined }
-const postQueue: HookPostQueue = globalThis.__orcaPiStatusPostQueue ??= { activePost: null, pendingPost: null, latestPost: null, finalPosts: [], orderedPosts: [], orderedBytes: 0, pluginToolHooksWanted: false, finalRetryTimer: null, postRevision: 0, retryTimer: null }
-const adoptedLegacyActivePost = postQueue.activePost !== null && typeof postQueue.drain !== 'function'
-postQueue.orderedPosts ??= []
-postQueue.orderedBytes ??= 0
-postQueue.pluginToolHooksWanted ??= false
+const postQueue: HookPostQueue = globalThis.__orcaPiStatusPostQueue ??= { activePost: null, pendingPost: null, latestPost: null, finalPosts: [], finalRetryTimer: null, postRevision: 0, retryTimer: null }
 
 function cancelPostRetry(): void {
   if (postQueue.retryTimer !== null) clearTimeout(postQueue.retryTimer)
@@ -46,92 +16,19 @@ function cancelPostRetry(): void {
 
 // Queued posts build their body later and already include newer state.
 function hasQueuedPost(): boolean {
-  return postQueue.pendingPost !== null || (postQueue.orderedPosts?.length ?? 0) > 0 || postQueue.retryTimer !== null
-}
-
-function pushFinalPost(post: HookPost): void {
-  post.final = true
-  post.fromOrdered = false
-  if (postQueue.finalPosts.length >= MAX_FINAL_POSTS) {
-    const dropIdx = postQueue.finalPosts[0] === postQueue.activePost ? 1 : 0
-    if (dropIdx < postQueue.finalPosts.length) postQueue.finalPosts.splice(dropIdx, 1)
-  }
-  postQueue.finalPosts.push(post)
-}
-
-function removeOrderedAt(queue: HookPost[], index: number): void {
-  const [removed] = queue.splice(index, 1)
-  if (removed) postQueue.orderedBytes = Math.max(0, (postQueue.orderedBytes ?? 0) - (removed.bytes ?? 0))
-}
-
-function trimOrderedPostExtra(extra: Record<string, unknown>, bytes: number): { extra: Record<string, unknown>; bytes: number } {
-  if (bytes <= MAX_ORDERED_POST_BYTES) return { extra, bytes }
-  const slim: Record<string, unknown> = {}
-  for (const [key, value] of Object.entries(extra)) {
-    if (key === 'tool_input') continue
-    slim[key] = typeof value === 'string' && value.length > 65536 ? Buffer.from(value.slice(0, 65536), 'utf8').toString('utf8') : value
-  }
-  const slimBytes = estimateJsonBytes(slim)
-  return slimBytes <= MAX_ORDERED_POST_BYTES ? { extra: slim, bytes: slimBytes } : { extra: {}, bytes: 2 }
-}
-
-function evictOrderedToBudget(queue: HookPost[], reserveCount: number, reserveBytes: number, protectHead: boolean): void {
-  const startIdx = protectHead && queue.length > 0 ? 1 : 0
-  while (queue.length + reserveCount > MAX_ORDERED_POSTS || (postQueue.orderedBytes ?? 0) + reserveBytes > MAX_ORDERED_POST_BYTES) {
-    if (queue.length === 0) break
-    let dropIdx = -1
-    for (let i = startIdx; i < queue.length; i++) {
-      if (!CRITICAL_ORDERED_EVENTS.has(queue[i].hookEventName)) { dropIdx = i; break }
-    }
-    if (dropIdx < 0) dropIdx = startIdx < queue.length ? startIdx : 0
-    if (dropIdx === 0 && postQueue.retryTimer !== null) cancelPostRetry()
-    removeOrderedAt(queue, dropIdx)
-  }
-}
-
-function enqueueOrderedPost(entry: HookPost): void {
-  const queue = (postQueue.orderedPosts ??= [])
-  const trimmed = trimOrderedPostExtra(entry.extra, estimateJsonBytes(entry.extra))
-  entry.extra = trimmed.extra
-  entry.bytes = trimmed.bytes
-  const tail = queue[queue.length - 1]
-  if (tail && tail.hookEventName === entry.hookEventName && COALESCABLE_ORDERED_EVENTS.has(entry.hookEventName)) {
-    removeOrderedAt(queue, queue.length - 1)
-  }
-  evictOrderedToBudget(queue, 1, trimmed.bytes, postQueue.retryTimer !== null)
-  queue.push(entry)
-  postQueue.orderedBytes = (postQueue.orderedBytes ?? 0) + trimmed.bytes
-}
-
-function disablePluginToolHooks(): void {
-  postQueue.pluginToolHooksWanted = false
-  clearToolCallInputState()
-  const ordered = postQueue.orderedPosts ?? []
-  if (ordered.length === 0) return
-  const last = ordered[ordered.length - 1]
-  postQueue.orderedPosts = []
-  postQueue.orderedBytes = 0
-  if (!postQueue.pendingPost && last) {
-    const extra = last.hookEventName === 'tool_execution_end' ? { tool_name: last.extra.tool_name, ...(last.extra.ui_prompt_active === true ? { ui_prompt_active: true } : {}) } : last.extra
-    const collapsed = { ...last, extra, fromOrdered: false, bytes: undefined }
-    postQueue.pendingPost = collapsed
-    if (postQueue.latestPost === last) postQueue.latestPost = collapsed
-  }
+  return postQueue.pendingPost !== null || postQueue.retryTimer !== null
 }
 
 function resetPostQueue(): void {
   cancelPostRetry()
-  clearToolCallInputState()
   postQueue.postRevision++
-  const ordered = postQueue.orderedPosts ?? []
-  for (const post of [postQueue.activePost, ...ordered, postQueue.pendingPost, postQueue.latestPost]) {
+  for (const post of [postQueue.activePost, postQueue.pendingPost, postQueue.latestPost]) {
     if (!post || post.hookEventName !== 'agent_end' || post.delivered || post.final) continue
-    pushFinalPost(post)
+    post.final = true
+    postQueue.finalPosts.push(post)
   }
   postQueue.pendingPost = null
   postQueue.latestPost = null
-  postQueue.orderedPosts = []
-  postQueue.orderedBytes = 0
   drainPosts()
 }
 
@@ -148,19 +45,10 @@ function retireTurnCompletionPosts(metadata: Record<string, unknown>): void {
 }
 
 function drainPosts(): void {
-  if (postQueue.activePost || postQueue.finalRetryTimer !== null || postQueue.retryTimer !== null) return
-  const ordered = (postQueue.orderedPosts ??= [])
-  let next: HookPost | undefined
-  if (postQueue.finalPosts.length > 0) {
-    next = postQueue.finalPosts[0]
-  } else if (ordered.length > 0) {
-    next = ordered[0]
-    removeOrderedAt(ordered, 0)
-  } else if (postQueue.pendingPost) {
-    next = postQueue.pendingPost
-    postQueue.pendingPost = null
-  }
+  if (postQueue.activePost || postQueue.finalRetryTimer !== null) return
+  const next = postQueue.finalPosts[0] ?? postQueue.pendingPost
   if (!next) return
+  if (!next.final) postQueue.pendingPost = null
   postQueue.activePost = next
   void postOnce(next.hookEventName, next.extra, next.metadata, next.ompRuntime, next.final === true)
     .then(() => {
@@ -176,59 +64,29 @@ function drainPosts(): void {
         }
         postQueue.finalRetryTimer = setTimeout(() => {
           postQueue.finalRetryTimer = null
-          ;(postQueue.drain ?? drainPosts)()
+          drainPosts()
         }, 250 * 2 ** next.attempts++)
         if (typeof postQueue.finalRetryTimer.unref === 'function') postQueue.finalRetryTimer.unref()
         return
       }
-      if (!next.ompRuntime) return
-      if (next.fromOrdered && ordered !== postQueue.orderedPosts) return
-      const mustRetryOrdered = next.fromOrdered === true && ((ordered.length === 0 && !postQueue.pendingPost && next.revision === postQueue.postRevision) || CRITICAL_ORDERED_EVENTS.has(next.hookEventName))
-      if (!mustRetryOrdered && next.revision !== postQueue.postRevision) return
-      if (next.fromOrdered && !mustRetryOrdered) return
+      if (!next.ompRuntime || next.revision !== postQueue.postRevision) return
       if (next.attempts >= 3) {
         console.warn('[orca-pi-status] hook delivery failed after retries:', next.hookEventName)
         return
       }
       const delay = 250 * 2 ** next.attempts++
-      cancelPostRetry()
-      if (next.fromOrdered) {
-        const trimmed = trimOrderedPostExtra(next.extra, next.bytes ?? estimateJsonBytes(next.extra))
-        next.extra = trimmed.extra
-        next.bytes = trimmed.bytes
-        ordered.unshift(next)
-        postQueue.orderedBytes = (postQueue.orderedBytes ?? 0) + trimmed.bytes
-        evictOrderedToBudget(ordered, 0, 0, true)
-      }
       postQueue.retryTimer = setTimeout(() => {
         postQueue.retryTimer = null
-        if (!next.fromOrdered) {
-          if (next.revision !== postQueue.postRevision) return
-          postQueue.pendingPost = next
-        }
-        ;(postQueue.drain ?? drainPosts)()
+        if (next.revision !== postQueue.postRevision) return
+        postQueue.pendingPost = next
+        drainPosts()
       }, delay)
       if (typeof postQueue.retryTimer.unref === 'function') postQueue.retryTimer.unref()
     })
     .finally(() => {
       postQueue.activePost = null
-      ;(postQueue.drain ?? drainPosts)()
+      drainPosts()
     })
-}
-postQueue.drain = drainPosts
-if (adoptedLegacyActivePost) {
-  let legacyTicks = 0
-  const handoffLegacyDrain = (): void => {
-    if (postQueue.activePost === null) {
-      ;(postQueue.drain ?? drainPosts)()
-      return
-    }
-    if (++legacyTicks >= 40) return
-    const t = setTimeout(handoffLegacyDrain, 25)
-    if (typeof t.unref === 'function') t.unref()
-  }
-  const t = setTimeout(handoffLegacyDrain, 25)
-  if (typeof t.unref === 'function') t.unref()
 }
 
 let piUiPromptDepth = 0
@@ -259,14 +117,9 @@ function updateModelMetadata(source: unknown): void {
 }
 
 type SubagentDetail = { agentType?: string; description?: string; startedAt: number; workflow?: boolean; parent?: string; registration?: object }
-type SubagentRoster = { active: Set<string>; exited?: Set<string>; details?: Map<string, SubagentDetail>; waiting: boolean; ownsPane?: boolean; runGeneration?: number; endedRunGeneration?: number; completionPostedGeneration?: number; parked?: Map<string, Map<string, SubagentDetail>>; onEvent?: (event: unknown, forcedStatus?: string) => void; listener?: (event: unknown) => void; onRunnerExit?: (event: unknown) => void; runnerExitListener?: (event: unknown) => void; runnerExitCheck?: ReturnType<typeof setTimeout> | null; onRunnerExitSettled?: () => void; heldTurnRepostCheck?: ReturnType<typeof setTimeout> | null; lastChildEventAt?: number }
+type SubagentRoster = { active: Set<string>; exited?: Set<string>; details?: Map<string, SubagentDetail>; waiting: boolean; ownsPane?: boolean; runGeneration?: number; endedRunGeneration?: number; completionPostedGeneration?: number; parked?: Map<string, Map<string, SubagentDetail>>; onEvent?: (event: unknown, forcedStatus?: string) => void; listener?: (event: unknown) => void; onRunnerExit?: (event: unknown) => void; runnerExitListener?: (event: unknown) => void; runnerExitCheck?: ReturnType<typeof setTimeout> | null; onRunnerExitSettled?: () => void }
 const HOOK_BODY_BUDGET_BYTES = 500000
 const SUBAGENTS_FIELD_BYTES = Buffer.byteLength(',"subagents":[]')
-const NATIVE_CHAT_ROSTER_MAX_BYTES = 262144
-const NATIVE_CHAT_ROSTER_MAX_ENTRIES = 256
-const NATIVE_CHAT_ENDED_RESERVE_BYTES = 53264
-const NATIVE_CHAT_SUBAGENTS_BUDGET_BYTES = NATIVE_CHAT_ROSTER_MAX_BYTES - 1 - NATIVE_CHAT_ENDED_RESERVE_BYTES
-const NATIVE_CHAT_ENDED_FIELD_BYTES = Buffer.byteLength(',"ended":{}')
 let subagentRoster: SubagentRoster | null = null
 
 function isVisibleSubagent(roster: SubagentRoster, id: string): boolean {
@@ -281,19 +134,12 @@ function subagentPreview(value: string | undefined, maxLength: number): string |
   return preview || undefined
 }
 
-function isNativeChatSubagentId(id: string): boolean {
-  const trimmed = id.trim()
-  return trimmed.length > 0 && trimmed.length <= 64 && !/[\x00-\x1f\x7f]/.test(trimmed) && !trimmed.startsWith('command:')
-}
-
-function subagentPayload(byteBudget: number, maxEntries = Infinity, idFilter?: (id: string) => boolean): Record<string, unknown> {
+function subagentPayload(byteBudget: number): Record<string, unknown> {
   if (!subagentRoster) return {}
   const subagents: Record<string, unknown>[] = []
   let bytes = SUBAGENTS_FIELD_BYTES
   for (const id of subagentRoster.active) {
-    if (subagents.length >= maxEntries) break
     if (!isVisibleSubagent(subagentRoster, id)) continue
-    if (idFilter && !idFilter(id)) continue
     const detail = subagentRoster.details?.get(id)
     const agentType = subagentPreview(detail?.agentType, 40)
     const description = subagentPreview(detail?.description, 160)
@@ -308,7 +154,6 @@ function subagentPayload(byteBudget: number, maxEntries = Infinity, idFilter?: (
 
 let nativeChatUi: { setStatus?: (key: string, text: string | undefined) => void } | null = null
 const nativeChatEndings = new Map<string, string>()
-let nativeChatLastLive = new Set<string>()
 let nativeChatRosterText = ''
 let nativeChatPublishQueued = false
 function captureNativeChatUi(ctx): void {
@@ -319,29 +164,10 @@ function nativeChatRosterChanged(): void {
   nativeChatPublishQueued = true
   void Promise.resolve().then(() => {
     nativeChatPublishQueued = false
-    const pendingEndings = new Map(nativeChatEndings)
+    const ended = nativeChatEndings.size > 0 ? { ended: Object.fromEntries(nativeChatEndings) } : {}
     nativeChatEndings.clear()
-    const subagents = (subagentPayload(NATIVE_CHAT_SUBAGENTS_BUDGET_BYTES, NATIVE_CHAT_ROSTER_MAX_ENTRIES, isNativeChatSubagentId).subagents as { id: string }[] | undefined) ?? []
-    const nextLive = new Set(subagents.map((row) => row.id))
-    const baseText = JSON.stringify({ subagents })
-    let bytes = Buffer.byteLength(baseText)
-    const endedEntries: [string, string][] = []
-    const appendEnding = (id: string, status: string): void => {
-      if (endedEntries.length >= NATIVE_CHAT_ROSTER_MAX_ENTRIES || nextLive.has(id) || id !== id.trim() || !isNativeChatSubagentId(id)) return
-      const entryBytes = Buffer.byteLength(JSON.stringify(id) + ':' + JSON.stringify(status)) + (endedEntries.length === 0 ? NATIVE_CHAT_ENDED_FIELD_BYTES : 1)
-      if (bytes + entryBytes > NATIVE_CHAT_ROSTER_MAX_BYTES) return
-      bytes += entryBytes
-      endedEntries.push([id, status])
-    }
-    for (const [id, status] of pendingEndings) {
-      if (nativeChatLastLive.has(id)) appendEnding(id, status)
-    }
-    for (const [id, status] of pendingEndings) {
-      if (!nativeChatLastLive.has(id)) appendEnding(id, status)
-    }
-    const text = endedEntries.length > 0 ? JSON.stringify({ subagents, ended: Object.fromEntries(endedEntries) }) : baseText
+    const text = JSON.stringify({ subagents: [], ...subagentPayload(Infinity), ...ended })
     if (text === nativeChatRosterText) return
-    nativeChatLastLive = nextLive
     nativeChatRosterText = text
     try {
       nativeChatUi?.setStatus?.('orca-subagents', text)
@@ -474,47 +300,20 @@ function post(hookEventName: string, extra: Record<string, unknown> = {}, final 
   const ompRuntime = isOmpRuntime()
   const metadata = getPostSessionMetadata(ompRuntime)
   if (final) {
-    pushFinalPost({ revision: postQueue.postRevision, attempts: 0, delivered: false, hookEventName, extra, metadata, ompRuntime, final })
-    drainPosts()
-    return
-  }
-  // New turns supersede same-session completions preserved across reload.
-  if (hookEventName === 'before_agent_start' || hookEventName === 'agent_start') retireTurnCompletionPosts(metadata)
-  // Model changes must not erase an unacknowledged completion in the latest-only slot.
-  const previousCompletion = postQueue.latestPost?.hookEventName === 'agent_end' && !postQueue.latestPost.delivered && postQueue.latestPost.metadata.session_id === metadata.session_id
-  const resolvedExtra = { ...extra, ...(!ompRuntime && piUiPromptDepth > 0 ? { ui_prompt_active: true } : {}) }
-  // An unacknowledged startup post is the pane's only row source; a model pick must not replace it.
-  const previousStart = postQueue.latestPost?.hookEventName === 'session_start' && !postQueue.latestPost.delivered && postQueue.latestPost.metadata.session_id === metadata.session_id
-  const resolvedEventName = ompRuntime && hookEventName === 'model_select' && (previousCompletion || previousStart) ? postQueue.latestPost.hookEventName : hookEventName
-  if (postQueue.pluginToolHooksWanted) {
-    if ((postQueue.orderedPosts?.length ?? 0) === 0) cancelPostRetry()
-    if (postQueue.pendingPost) {
-      enqueueOrderedPost({ ...postQueue.pendingPost, fromOrdered: true })
-      postQueue.pendingPost = null
-    }
-    const entry: HookPost = {
-      revision: ++postQueue.postRevision,
-      attempts: 0,
-      delivered: false,
-      hookEventName: resolvedEventName,
-      extra: resolvedExtra,
-      metadata,
-      ompRuntime,
-      fromOrdered: true,
-    }
-    enqueueOrderedPost(entry)
-    postQueue.latestPost = entry
+    postQueue.finalPosts.push({ revision: postQueue.postRevision, attempts: 0, delivered: false, hookEventName, extra, metadata, ompRuntime, final })
     drainPosts()
     return
   }
   cancelPostRetry()
+  if (hookEventName === 'before_agent_start' || hookEventName === 'agent_start') retireTurnCompletionPosts(metadata)
+// Model changes must not erase an unacknowledged completion in the latest-only slot.
+  const previousCompletion = postQueue.latestPost?.hookEventName === 'agent_end' && !postQueue.latestPost.delivered && postQueue.latestPost.metadata.session_id === metadata.session_id
   postQueue.pendingPost = {
     revision: ++postQueue.postRevision,
     attempts: 0,
     delivered: false,
-    hookEventName: resolvedEventName,
-    // Every coalesced snapshot must retain current modal state.
-    extra: resolvedExtra,
+    hookEventName: ompRuntime && hookEventName === 'model_select' && previousCompletion ? 'agent_end' : hookEventName,
+    extra: { ...extra, ...(!ompRuntime && piUiPromptDepth > 0 ? { ui_prompt_active: true } : {}) },
     metadata,
     ompRuntime,
   }
@@ -567,14 +366,10 @@ async function postOnce(
       timeoutPromise,
     ])
     if (!response.ok) throw new Error('Orca hook HTTP ' + response.status)
-    const wantedHeader = response.headers?.get?.('x-orca-tool-hooks')
-    if (wantedHeader === '1') postQueue.pluginToolHooksWanted = true
-    else if (wantedHeader === '0') disablePluginToolHooks()
   } catch (error) {
-    // After WSL loopback failure, retry through host curl.exe; WSL fallback does not support plugin tool hooks.
+    // After WSL loopback failure, retry through host curl.exe.
     if (!isWslRuntime()) throw error
     await postViaWindowsCurl(body, ompRuntime)
-    disablePluginToolHooks()
   } finally {
     if (timeout) clearTimeout(timeout)
   }
@@ -619,68 +414,6 @@ function resolveWindowsCurlPath(): string | null {
   return cachedWindowsCurlPath
 }
 
-// Convert /mnt/<drive>/... or \\wsl.localhost without spawning wslpath; fall back to wslpath only when WSL_DISTRO_NAME is absent.
-function toWindowsPath(posixPath: string): string | null {
-  const driveMatch = posixPath.match(/^\/mnt\/([a-zA-Z])\/(.*)$/)
-  if (driveMatch) {
-    return `${driveMatch[1].toUpperCase()}:\\${driveMatch[2].replace(/\//g, '\\')}`
-  }
-  const distro = process.env.WSL_DISTRO_NAME
-  if (distro && posixPath.startsWith('/')) {
-    return `\\\\wsl.localhost\\${distro}${posixPath.replace(/\//g, '\\')}`
-  }
-  try {
-    const { execFileSync } = require('child_process')
-    const out = String(execFileSync('wslpath', ['-w', posixPath], { encoding: 'utf8', timeout: 2000 })).trim()
-    if (out) return out
-  } catch {
-  }
-  return null
-}
-
-function escapeCurlConfigToken(token: string): string {
-  return token.replace(/[\r\n]/g, ' ').replace(/\\/g, '\\\\').replace(/"/g, '\\"')
-}
-
-// Keep the hook token off WSL /proc/<pid>/cmdline: reuse matching Windows endpoint.curl or an owner-only mkdtemp dir.
-function prepareWindowsCurlConfig(windowsToken: string): { winPath: string; cleanup: () => void } | null {
-  const fs = require('fs')
-  const path = require('path')
-  const os = require('os')
-  const expectedLine = `header = "X-Orca-Agent-Hook-Token: ${escapeCurlConfigToken(windowsToken)}"`
-  const endpoint = process.env.ORCA_AGENT_HOOK_ENDPOINT
-  if (endpoint && /^\/mnt\/[a-zA-Z]\//.test(endpoint)) {
-    const sibling = path.join(path.dirname(endpoint), 'endpoint.curl')
-    try {
-      if (String(fs.readFileSync(sibling, 'utf8')).trim() === expectedLine) {
-        const winPath = toWindowsPath(sibling)
-        if (winPath) return { winPath, cleanup: () => {} }
-      }
-    } catch {
-    }
-  }
-  let tmpDir: string | null = null
-  try {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-wsl-curl-'))
-    try { fs.chmodSync(tmpDir, 0o700) } catch {}
-    const tmpPath = path.join(tmpDir, 'endpoint.curl')
-    fs.writeFileSync(tmpPath, `${expectedLine}\n`, { mode: 0o600 })
-    const winPath = toWindowsPath(tmpPath)
-    if (!winPath) {
-      try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
-      return null
-    }
-    const dirToClean = tmpDir
-    return {
-      winPath,
-      cleanup: () => { try { fs.rmSync(dirToClean, { recursive: true, force: true }) } catch {} }
-    }
-  } catch {
-    if (tmpDir) { try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {} }
-    return null
-  }
-}
-
 // Guest loopback may not reach Windows Orca; retry through host curl.exe.
 async function postViaWindowsCurl(body: string, ompRuntime: boolean): Promise<void> {
   const curlPath = resolveWindowsCurlPath()
@@ -689,45 +422,39 @@ async function postViaWindowsCurl(body: string, ompRuntime: boolean): Promise<vo
   if (!curlPath || !windowsPort || !windowsToken) throw new Error('Orca WSL hook bridge unavailable')
   // Stale guest endpoints must fall back to current host coordinates.
   const windowsUrl = `http://127.0.0.1:${windowsPort}${resolveHookPath(ompRuntime)}`
-  const curlConfig = prepareWindowsCurlConfig(windowsToken)
-  if (!curlConfig) throw new Error('Orca WSL hook config unavailable')
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const { spawn } = require('child_process')
-      const child = spawn(
-        curlPath,
-        [
-          '-sS', '--fail',
-          // WSL interop needs a bounded, acknowledged delivery window.
-          '--connect-timeout', '3',
-          '--max-time', '10',
-          '--noproxy', '127.0.0.1',
-          '-o', 'NUL',
-          '-X', 'POST',
-          '-K', curlConfig.winPath,
-          '-H', 'Content-Type: application/json',
-          '--data-binary', '@-',
-          windowsUrl
-        ],
-        { stdio: ['pipe', 'ignore', 'ignore'] }
-      )
-      const timer = setTimeout(() => {
-        try { child.kill() } catch {}
-        reject(new Error('Orca WSL hook delivery timed out'))
-      }, 11000)
-      if (typeof timer.unref === 'function') timer.unref()
-      const fail = (error: Error): void => { clearTimeout(timer); reject(error) }
-      child.on('error', fail)
-      child.stdin.on('error', fail)
-      child.on('close', (code: number | null) => {
-        clearTimeout(timer)
-        if (code === 0) resolve(); else reject(new Error('Orca WSL hook exit ' + code))
-      })
-      child.stdin.end(body)
+  await new Promise<void>((resolve, reject) => {
+    const { spawn } = require('child_process')
+    const child = spawn(
+      curlPath,
+      [
+        '-sS', '--fail',
+        // WSL interop needs a bounded, acknowledged delivery window.
+        '--connect-timeout', '3',
+        '--max-time', '10',
+        '--noproxy', '127.0.0.1',
+        '-o', 'NUL',
+        '-X', 'POST',
+        '-H', 'Content-Type: application/json',
+        '-H', `X-Orca-Agent-Hook-Token: ${windowsToken}`,
+        '--data-binary', '@-',
+        windowsUrl
+      ],
+      { stdio: ['pipe', 'ignore', 'ignore'] }
+    )
+    const timer = setTimeout(() => {
+      try { child.kill() } catch {}
+      reject(new Error('Orca WSL hook delivery timed out'))
+    }, 11000)
+    if (typeof timer.unref === 'function') timer.unref()
+    const fail = (error: Error): void => { clearTimeout(timer); reject(error) }
+    child.on('error', fail)
+    child.stdin.on('error', fail)
+    child.on('close', (code: number | null) => {
+      clearTimeout(timer)
+      if (code === 0) resolve(); else reject(new Error('Orca WSL hook exit ' + code))
     })
-  } finally {
-    curlConfig.cleanup()
-  }
+    child.stdin.end(body)
+  })
 }
 
 function statusInputReferencesCredentialPath(value: string): boolean {
@@ -813,16 +540,6 @@ function isStatusOwnerAlive(pid: string): boolean {
   }
 }
 
-function ompUnwrittenSessionFields(run: { runGeneration?: number; waiting: boolean }): Record<string, unknown> {
-  // A started run already published this session; dropping it mid-turn would lose its resume link.
-  if ((run.runGeneration ?? 0) > 0 || run.waiting) return {}
-  const file = getPostSessionMetadata(true).session_file
-  try {
-    if (typeof file === 'string' && require('fs').existsSync(file)) return {}
-  } catch {}
-  return { session_id: undefined, session_file: undefined }
-}
-
 // Inherited pane identity permits only the lead process; PID equality retains in-process reloads.
 export default function (pi): void {
   const ownerPid = process.env.ORCA_PI_STATUS_OWNED
@@ -844,7 +561,6 @@ export default function (pi): void {
   const registration = {}
   function resetSubagentRoster(): void {
     clearRunnerExitCheck()
-    clearHeldTurnRepostCheck()
     lifecycleState.active.clear()
     lifecycleState.exited?.clear()
     subagentDetails.clear()
@@ -923,7 +639,6 @@ export default function (pi): void {
   pi.on('session_branch', onOmpSessionChange)
   onStatus('session_shutdown', (event) => {
     clearPendingAgentEndCheck()
-    clearHeldTurnRepostCheck()
     if (isOmpRuntime()) {
       clearRunnerExitCheck()
       resetPostQueue()
@@ -943,22 +658,11 @@ export default function (pi): void {
   })
 
   if (isOmpRuntime() && typeof pi.registerCommand === 'function' && typeof pi.setModel === 'function') {
-    let latestModelRequest = 0
     pi.registerCommand('orca-model', {
       description: 'Switch the model selected in Orca',
       handler: async (selector, ctx) => {
-        const request = ++latestModelRequest
-        const wanted = selector.trim()
-        const findModel = () => ctx.modelRegistry.getAvailable().find((candidate) => candidate.provider + '/' + candidate.id === wanted)
-        let model = findModel()
-        // Why: the picker lists models after discovery, but this session's registry may still be filling in.
-        if (!model && typeof ctx.modelRegistry.awaitBackgroundRefresh === 'function') {
-          if (ctx.modelRegistry.isBackgroundRefreshPending?.() !== false) ctx.ui.notify('Waiting for model discovery...', 'info')
-          await ctx.modelRegistry.awaitBackgroundRefresh()
-          // Why: a newer pick made while this one waited must win.
-          if (request !== latestModelRequest) return
-          model = findModel()
-        }
+        const models = ctx.modelRegistry.getAvailable()
+        const model = models.find((candidate) => candidate.provider + '/' + candidate.id === selector.trim())
         if (!model) {
           ctx.ui.notify('Model is no longer available. Refresh the Orca model picker.', 'error')
           return
@@ -969,22 +673,18 @@ export default function (pi): void {
         }
         updateRuntimeOmpSessionMetadata(ctx)
         updateModelMetadata({ model })
-        post('model_select', ompUnwrittenSessionFields(lifecycleState))
+        post('model_select')
       }
     })
     ompModelSwitchSupported = true
   }
   onStatus('session_start', (event, ctx) => {
     updateSessionMetadata(ctx)
-    updateRuntimeOmpSessionMetadata(ctx)
     piUiPromptDepth = 0
     captureNativeChatUi(ctx)
-    syncHeldTurnRepostCheck()
     // Reload replaces registration without ending the turn; preserve status and unread state.
     if (event.reason === 'reload') return
-    if (isOmpRuntime() && (lifecycleState.runGeneration > 0 || lifecycleState.waiting)) return
-    clearToolCallInputState()
-    post('session_start', isOmpRuntime() ? ompUnwrittenSessionFields(lifecycleState) : {})
+    post('session_start')
     replyFinishedAt = undefined
     restoreParkedSubagents()
     if (lifecycleState.waiting) post('agent_start')
@@ -1006,128 +706,26 @@ export default function (pi): void {
     post('agent_start')
   })
 
-  function readToolCallId(event: unknown, key: string): string | undefined {
-    if (!event || typeof event !== 'object') return undefined
-    const value = (event as Record<string, unknown>)[key]
-    return typeof value === 'string' && value.length > 0 ? (value.length > 256 ? Buffer.from(value.slice(0, 256), 'utf8').toString('utf8') : value) : undefined
-  }
-
-  function toolCallIdentity(toolCallId?: string, parentToolCallId?: string): Record<string, string> {
-    return {
-      ...(toolCallId ? { tool_call_id: toolCallId } : {}),
-      ...(parentToolCallId ? { parent_tool_call_id: parentToolCallId } : {}),
-    }
-  }
-
-  function deleteCachedToolInput(toolCallId: string): void {
-    const prev = toolInputsByCallId.get(toolCallId)
-    if (!prev) return
-    toolInputsByCallId.delete(toolCallId)
-    cachedToolInputBytes = Math.max(0, cachedToolInputBytes - prev.bytes)
-  }
-
-  function rememberToolInput(toolCallId: string | undefined, input: unknown): void {
-    if (!toolCallId || input === undefined) return
-    const bytes = Buffer.byteLength(toolCallId) + estimateJsonBytes(input)
-    if (bytes > MAX_CACHED_TOOL_INPUT_BYTES) return
-    deleteCachedToolInput(toolCallId)
-    while (toolInputsByCallId.size >= MAX_CACHED_TOOL_INPUTS || cachedToolInputBytes + bytes > MAX_CACHED_TOOL_INPUT_BYTES) {
-      const oldest = toolInputsByCallId.keys().next().value
-      if (oldest === undefined) break
-      deleteCachedToolInput(oldest)
-    }
-    toolInputsByCallId.set(toolCallId, { value: input, bytes })
-    cachedToolInputBytes += bytes
-  }
-
-  function takeToolInput(toolCallId: string | undefined): unknown {
-    if (!toolCallId) return undefined
-    const entry = toolInputsByCallId.get(toolCallId)
-    if (!entry) return undefined
-    deleteCachedToolInput(toolCallId)
-    return entry.value
-  }
-
-  function rememberCompletedToolResult(toolCallId: string): void {
-    completedToolResultCallIds.delete(toolCallId)
-    if (completedToolResultCallIds.size >= MAX_COMPLETED_TOOL_RESULTS) {
-      const oldest = completedToolResultCallIds.values().next().value
-      if (oldest !== undefined) completedToolResultCallIds.delete(oldest)
-    }
-    completedToolResultCallIds.add(toolCallId)
-  }
-
   onStatus('tool_execution_start', (event, ctx) => {
     updateRuntimeOmpSessionMetadata(ctx)
-    if (isOmpRuntime() && !isTurnInFlight()) return
-    const sanitized = sanitizeStatusToolInput(event?.args)
-    if (!postQueue.pluginToolHooksWanted) {
-      post('tool_execution_start', { tool_name: event?.toolName, tool_input: sanitized })
-      return
-    }
-    const toolCallId = readToolCallId(event, 'toolCallId')
-    const parentToolCallId = readToolCallId(event, 'parentToolCallId')
-    rememberToolInput(toolCallId, sanitized)
     post('tool_execution_start', {
-      tool_name: event?.toolName,
-      tool_input: sanitized,
-      ...toolCallIdentity(toolCallId, parentToolCallId),
+      tool_name: event.toolName,
+      tool_input: sanitizeStatusToolInput(event.args),
     })
   })
 
   onStatus('tool_call', (event, ctx) => {
     updateRuntimeOmpSessionMetadata(ctx)
-    if (isOmpRuntime() && !isTurnInFlight()) return
-    const sanitized = sanitizeStatusToolInput(event?.input)
-    if (!postQueue.pluginToolHooksWanted) {
-      post('tool_call', { tool_name: event?.toolName, tool_input: sanitized })
-      return
-    }
-    const toolCallId = readToolCallId(event, 'toolCallId')
-    const parentToolCallId = readToolCallId(event, 'parentToolCallId')
-    rememberToolInput(toolCallId, sanitized)
     post('tool_call', {
-      tool_name: event?.toolName,
-      tool_input: sanitized,
-      ...toolCallIdentity(toolCallId, parentToolCallId),
-    })
-  })
-
-  // Nested eval/codemode tools (with or without parentToolCallId) emit tool_result without tool_execution_end.
-  onStatus('tool_result', (event, ctx) => {
-    if (!postQueue.pluginToolHooksWanted) return
-    const toolCallId = readToolCallId(event, 'toolCallId')
-    if (!toolCallId) return
-    updateRuntimeOmpSessionMetadata(ctx)
-    if (isOmpRuntime() && !isTurnInFlight()) return
-    const parentToolCallId = readToolCallId(event, 'parentToolCallId')
-    const cachedInput = takeToolInput(toolCallId)
-    const sanitized = event && typeof event === 'object' && 'input' in event && event.input !== undefined
-      ? sanitizeStatusToolInput(event.input)
-      : cachedInput
-    rememberCompletedToolResult(toolCallId)
-    post('tool_execution_end', {
-      tool_name: event?.toolName,
-      ...toolCallIdentity(toolCallId, parentToolCallId),
-      ...(sanitized !== undefined ? { tool_input: sanitized } : {}),
+      tool_name: event.toolName,
+      tool_input: sanitizeStatusToolInput(event.input),
     })
   })
 
   onStatus('tool_execution_end', (event, ctx) => {
     updateRuntimeOmpSessionMetadata(ctx)
-    if (isOmpRuntime() && !isTurnInFlight()) return
-    if (!postQueue.pluginToolHooksWanted) {
-      post('tool_execution_end', { tool_name: event?.toolName })
-      return
-    }
-    const toolCallId = readToolCallId(event, 'toolCallId')
-    if (toolCallId && completedToolResultCallIds.delete(toolCallId)) return
-    const parentToolCallId = readToolCallId(event, 'parentToolCallId')
-    const cachedInput = takeToolInput(toolCallId)
     post('tool_execution_end', {
-      tool_name: event?.toolName,
-      ...toolCallIdentity(toolCallId, parentToolCallId),
-      ...(cachedInput !== undefined ? { tool_input: cachedInput } : {}),
+      tool_name: event.toolName,
     })
   })
 
@@ -1147,7 +745,6 @@ export default function (pi): void {
     post('tool_approval_resolved', {
       tool_name: event.toolName,
       approved: event.approved,
-      is_idle: !isTurnInFlight() && !isHeldByChildren(),
     })
   })
 
@@ -1248,7 +845,7 @@ export default function (pi): void {
     updateRuntimeOmpSessionMetadata(ctx)
     if (!isOmpRuntime()) return
     updateModelMetadata(event)
-    post('model_select', ompUnwrittenSessionFields(lifecycleState))
+    post('model_select')
   })
 
   // message_end finalizes preview text before agent_end, so dashboards see the latest reply sooner.
@@ -1274,36 +871,15 @@ export default function (pi): void {
     pendingAgentEndContext = null
   }
   const RUNNER_EXIT_GRACE_MS = 2000
-  const HELD_TURN_REPOST_INTERVAL_MS = 600000
-  const HELD_TURN_MAX_QUIET_MS = 24 * 60 * 60 * 1000
   function clearRunnerExitCheck(): void {
     if (lifecycleState.runnerExitCheck != null) clearTimeout(lifecycleState.runnerExitCheck)
     lifecycleState.runnerExitCheck = null
-  }
-  function clearHeldTurnRepostCheck(): void {
-    if (lifecycleState.heldTurnRepostCheck != null) clearTimeout(lifecycleState.heldTurnRepostCheck)
-    lifecycleState.heldTurnRepostCheck = null
-  }
-  function syncHeldTurnRepostCheck(): void {
-    if (!isHeldByChildren()) {
-      clearHeldTurnRepostCheck()
-      return
-    }
-    if (lifecycleState.heldTurnRepostCheck != null) return
-    lifecycleState.heldTurnRepostCheck = setTimeout(() => {
-      lifecycleState.heldTurnRepostCheck = null
-      if (Date.now() - (lifecycleState.lastChildEventAt ??= Date.now()) >= HELD_TURN_MAX_QUIET_MS) return
-      if (lifecycleState.waiting) postSubagentsUpdate()
-      syncHeldTurnRepostCheck()
-    }, HELD_TURN_REPOST_INTERVAL_MS)
-    if (typeof lifecycleState.heldTurnRepostCheck.unref === 'function') lifecycleState.heldTurnRepostCheck.unref()
   }
   function forgetSubagent(id: string): void {
     lifecycleState.active.delete(id)
     lifecycleState.exited?.delete(id)
     subagentDetails.delete(id)
     nativeChatRosterChanged()
-    syncHeldTurnRepostCheck()
   }
   function postSubagentsUpdate(): void {
     if (!hasQueuedPost()) post('subagents_update')
@@ -1343,12 +919,10 @@ export default function (pi): void {
     const status = forcedStatus ?? (event as { status?: unknown }).status
     if (!id) return
     if (isOmpRuntime() && !lifecycleState.ownsPane) return
-    lifecycleState.lastChildEventAt = Date.now()
     if (status === 'started') {
       lifecycleState.active.add(id)
       if (!subagentDetails.has(id)) subagentDetails.set(id, { agentType: readLabel(record.agent), description: readLabel(record.description) ?? readLabel(record.workflowKey) ?? (isOmpRuntime() ? id : undefined), startedAt: Date.now(), workflow: record.mode === 'workflow', parent: readLabel(record.parentWorkflowRunId), registration })
       nativeChatRosterChanged()
-      syncHeldTurnRepostCheck()
       if (!isTurnInFlight() && (isOmpRuntime() || lifecycleState.runGeneration === 0 || lifecycleState.completionPostedGeneration === lifecycleState.runGeneration)) {
         lifecycleState.waiting = true
         lifecycleState.completionPostedGeneration = -1
@@ -1374,7 +948,6 @@ export default function (pi): void {
   lifecycleState.onRunnerExit = (event: unknown): void => {
     const runId = event && typeof event === 'object' ? (event as { runId?: unknown }).runId : undefined
     if (typeof runId !== 'string' || !lifecycleState.active.has(runId)) return
-    lifecycleState.lastChildEventAt = Date.now()
     if (!lifecycleState.exited) lifecycleState.exited = new Set<string>()
     const wasVisible = isVisibleSubagent(lifecycleState, runId)
     lifecycleState.exited.add(runId)
@@ -1405,7 +978,6 @@ export default function (pi): void {
     lifecycleState.waiting = false
     if (lifecycleState.completionPostedGeneration === lifecycleState.endedRunGeneration) return false
     lifecycleState.completionPostedGeneration = lifecycleState.endedRunGeneration
-    clearToolCallInputState()
     piTurnInFlight = false
     const replyFields = takeCompletedReplyFields()
     post('agent_end', final ? { session_boundary: true } : replyFields, final)
@@ -1424,8 +996,6 @@ export default function (pi): void {
     }
     nativeChatRosterChanged()
     if (!isHeldByChildren()) return
-    lifecycleState.lastChildEventAt = Date.now()
-    syncHeldTurnRepostCheck()
     lifecycleState.waiting = true
     lifecycleState.completionPostedGeneration = -1
   }
