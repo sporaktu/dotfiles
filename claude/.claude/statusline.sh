@@ -13,6 +13,11 @@
 
 input=$(cat)
 
+# Save the plan rate limits for other tools (Devy's 80% weekly pause check reads this).
+printf '%s' "$input" | jq -ce 'select(.rate_limits != null) | {at: (now | floor), rate_limits}' \
+  > "$HOME/.cache/claude-rate-limits.json.tmp" 2>/dev/null \
+  && mv "$HOME/.cache/claude-rate-limits.json.tmp" "$HOME/.cache/claude-rate-limits.json" 2>/dev/null
+
 DIM=$'\033[2m'; RST=$'\033[0m'; BOLD=$'\033[1m'
 GRN=$'\033[32m'; YEL=$'\033[33m'; RED=$'\033[31m'; CYN=$'\033[36m'; MAG=$'\033[35m'; BLU=$'\033[34m'
 SEP="${DIM} │ ${RST}"
