@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Print the Lictor halves' battery as JSON, in the order the addresses are given:
+{"halves": [{"mac": "F9:..", "connected": true, "level": 82, "usb": false, "last": {"level": 82, "at": 1766980000}}]}
+The level is read from the keyboard over Bluetooth, which stays connected while a USB
+cable is in; ZMK sends no battery level over USB. "usb" means the half is plugged into
+this computer; a wall charger can't be seen from here. "last" is the last good reading."""
+import glob, json, os, sys, time
+from gi.repository import Gio, GLib
+
+BATTERY_LEVEL = "00002a19-0000-1000-8000-00805f9b34fb"
+# USB serial -> Bluetooth address. The half with this serial reset its Bluetooth link the
+# moment it was plugged in on 2026-12-28. Any other Lictor on USB is taken to be the other half.
+USB_SERIALS = {"6F34A9CC35E15F88": "F9:DE:21:CE:90:C6"}
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "sysmon-keyboard-battery.json")
+
+
+def sysfs(d, name):
+    try:
+        return open(os.path.join(d, name)).read().strip()
+    except OSError:
+        return ""
+
+
+def plugged(macs):
+    found = set()
+    for d in glob.glob("/sys/bus/usb/devices/*"):
+        if (sysfs(d, "idVendor"), sysfs(d, "idProduct"), sysfs(d, "product")) != ("1d50", "615e", "Lictor"):
+            continue
+        mac = USB_SERIALS.get(sysfs(d, "serial"))
+        if mac is None:
+            mac = next((m for m in macs if m not in USB_SERIALS.values()), None)
+        found.add(mac)
+    return found
+
+
+def bluez_objects(bus):
+    r = bus.call_sync("org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
+                      None, None, Gio.DBusCallFlags.NONE, 3000, None)
+    return r.unpack()[0]
+
+
+def level(bus, objects, dev):
+    for path, ifs in objects.items():
+        ch = ifs.get("org.bluez.GattCharacteristic1")
+        if ch and path.startswith(dev + "/") and ch.get("UUID") == BATTERY_LEVEL:
+            try:
+                r = bus.call_sync("org.bluez", path, "org.bluez.GattCharacteristic1", "ReadValue",
+                                  GLib.Variant("(a{sv})", ({},)), None, Gio.DBusCallFlags.NONE, 3000, None)
+                return int(bytes(r.unpack()[0])[0])
+            except (GLib.Error, IndexError):
+                break
+    return objects.get(dev, {}).get("org.bluez.Battery1", {}).get("Percentage")
+
+
+def main(macs):
+    try:
+        cache = json.load(open(CACHE))
+    except (OSError, ValueError):
+        cache = {}
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        objects = bluez_objects(bus)
+    except GLib.Error:
+        bus, objects = None, {}
+    usb = plugged(macs)
+    halves = []
+    for mac in macs:
+        dev = next((p for p, i in objects.items() if i.get("org.bluez.Device1", {}).get("Address") == mac), None)
+        connected = bool(dev and objects[dev]["org.bluez.Device1"].get("Connected"))
+        value = level(bus, objects, dev) if connected else None
+        if value is not None:
+            cache[mac] = {"level": value, "at": int(time.time())}
+        halves.append({"mac": mac, "connected": connected, "level": value, "usb": mac in usb, "last": cache.get(mac)})
+    try:
+        tmp = f"{CACHE}.{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump(cache, f)
+        os.replace(tmp, CACHE)
+    except OSError:
+        pass
+    return {"halves": halves}
+
+
+if __name__ == "__main__":
+    print(json.dumps(main(sys.argv[1:])))

@@ -21,6 +21,7 @@ PlasmoidItem {
         { mac: "E9:52:1D:90:93:D2", label: "R" }
     ]
     readonly property string mouseCommand: "sh -c '\"$HOME/.local/bin/sysmon-mouse-battery\"'"
+    readonly property string keyboardCommand: "sh -c '\"$HOME/.local/bin/sysmon-keyboard-battery\" " + keyboardHalves.map(h => h.mac).join(" ") + "'"
     readonly property string modelCommand: "sh -c '\"$HOME/.local/bin/sysmon-local-model\"'"
     readonly property int topN: 6
 
@@ -70,13 +71,14 @@ PlasmoidItem {
     S { id: diskRead; sensorId: "disk/all/read" }
     S { id: diskWrite; sensorId: "disk/all/write" }
     S { id: diskFree; sensorId: "disk/all/free" }
-    S { id: kb0; sensorId: "power/" + root.keyboardHalves[0].mac + "/chargePercentage"; updateRateLimit: 30000 }
-    S { id: kb1; sensorId: "power/" + root.keyboardHalves[1].mac + "/chargePercentage"; updateRateLimit: 30000 }
 
     readonly property real memPct: num(memTotal.value) > 0 ? 100 * num(memUsed.value) / num(memTotal.value) : 0
     readonly property real vramPct: num(vramTotal.value) > 0 ? 100 * num(vramUsed.value) / num(vramTotal.value) : 0
-    // The Lictor halves only report a percentage over Bluetooth, no charging flag,
-    // so "charging" is inferred: the level went up within the last 30 minutes.
+    // Helper reads each half over Bluetooth (which stays up while a cable is in) and checks
+    // whether it is on this computer's USB. A wall charger can't be seen, so a level that
+    // went up within the last 30 minutes also counts as charging.
+    property var kb: []
+    Timer { interval: 20000; running: true; repeat: true; triggeredOnStart: true; onTriggered: exec.connectSource(root.keyboardCommand) }
     property var kbPrev: [undefined, undefined]
     property var kbRoseAt: [0, 0]
     property double now: Date.now()
@@ -94,10 +96,23 @@ PlasmoidItem {
         var p = kbPrev.slice(); p[i] = v
         kbPrev = p; kbRoseAt = rose; now = Date.now()
     }
-    function kbCharging(i) { return kbRoseAt[i] > 0 && now - kbRoseAt[i] < 30 * 60000 }
-    Connections { target: kb0; function onValueChanged() { root.kbSeen(0, root.kbLevel(kb0)) } }
-    Connections { target: kb1; function onValueChanged() { root.kbSeen(1, root.kbLevel(kb1)) } }
-    function kbLevel(s) { return (s.status === Sensors.Sensor.Ready && typeof s.value === "number") ? s.value : undefined }
+    function kbUsb(i) { return !!(kb[i] && kb[i].usb) }
+    function kbCharging(i) { return kbUsb(i) || (kbRoseAt[i] > 0 && now - kbRoseAt[i] < 30 * 60000) }
+    function kbLevel(i) {
+        var h = kb[i]
+        if (!h) return undefined
+        if (typeof h.level === "number") return h.level
+        return (h.usb && h.last) ? h.last.level : undefined      // on the cable, Bluetooth down: last reading
+    }
+    function kbState(i) {
+        var h = kb[i]
+        if (!h) return " (not read yet)"
+        var live = typeof h.level === "number"
+        var t = h.usb ? ", plugged in" : kbCharging(i) ? ", charging (level rising)" : ""
+        if (!live && h.usb && h.last) t += ", level from " + Qt.formatDateTime(new Date(h.last.at * 1000), "ddd HH:mm")
+        if (!h.connected) t += h.usb ? " (Bluetooth not connected)" : " (not connected)"
+        return t
+    }
 
     // ---- mouse battery (helper asks the mouse once a minute; it only answers while awake) ----
     property var mouse: ({ ok: false, why: "not read yet" })
@@ -110,6 +125,13 @@ PlasmoidItem {
             disconnectSource(source)
             if (source === root.modelCommand) {
                 try { root.localModels = JSON.parse(data.stdout).models || [] } catch (e) { root.localModels = [] }
+                return
+            }
+            if (source === root.keyboardCommand) {
+                try {
+                    root.kb = JSON.parse(data.stdout).halves || []
+                    root.kb.forEach((h, i) => { if (typeof h.level === "number") root.kbSeen(i, h.level) })
+                } catch (e) { root.kb = [] }
                 return
             }
             try {
@@ -272,9 +294,8 @@ PlasmoidItem {
     readonly property string netDetail: "↓ " + rate(netDown.value) + "   ↑ " + rate(netUp.value) +
         "\nDisk: read " + rate(diskRead.value) + ", write " + rate(diskWrite.value) + ", " + bytes(diskFree.value) + " free"
     readonly property string kbDetail: keyboardHalves.map((h, i) =>
-        "Lictor " + h.label + " (" + h.mac.substring(0, 5) + "): " + batteryText(kbLevel(i === 0 ? kb0 : kb1)) +
-        (kbLevel(i === 0 ? kb0 : kb1) === undefined ? " (not connected)" : kbCharging(i) ? ", charging (level rising)" : "")).join("\n") +
-        "\nCharging is inferred from the level rising; the keyboard doesn't report it."
+        "Lictor " + h.label + " (" + h.mac.substring(0, 5) + "): " + batteryText(kbLevel(i)) + kbState(i)).join("\n") +
+        "\nWhile charging, the level can read higher than the battery really is."
     readonly property string mouseDetail: {
         var name = (mouse && mouse.name) || (mouseGood && mouseGood.name) || "Mouse"
         if (mouse.ok) return name + ": " + mouse.level + "%" + (mouse.charging ? ", charging" : "") + "  ·  " + (mouse.mv / 1000).toFixed(2) + " V"
@@ -365,8 +386,8 @@ PlasmoidItem {
         }
         Chip {
             label: "KB"; wantsProcesses: false
-            value: root.keyboardHalves[0].label + " " + root.batteryText(root.kbLevel(kb0)) + (root.kbCharging(0) ? "⚡" : "") + "  " + root.keyboardHalves[1].label + " " + root.batteryText(root.kbLevel(kb1)) + (root.kbCharging(1) ? "⚡" : "")
-            valueColor: root.batteryColor(Math.min(root.kbLevel(kb0) ?? 100, root.kbLevel(kb1) ?? 100))
+            value: root.keyboardHalves[0].label + " " + root.batteryText(root.kbLevel(0)) + (root.kbCharging(0) ? "⚡" : "") + "  " + root.keyboardHalves[1].label + " " + root.batteryText(root.kbLevel(1)) + (root.kbCharging(1) ? "⚡" : "")
+            valueColor: root.batteryColor(Math.min(root.kbLevel(0) ?? 100, root.kbLevel(1) ?? 100))
             Section { heading: "Keyboard battery"; detail: root.kbDetail; key: "" }
         }
         Chip {
