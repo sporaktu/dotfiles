@@ -23,6 +23,7 @@ PlasmoidItem {
     readonly property string mouseCommand: "sh -c '\"$HOME/.local/bin/sysmon-mouse-battery\"'"
     readonly property string keyboardCommand: "sh -c '\"$HOME/.local/bin/sysmon-keyboard-battery\" " + keyboardHalves.map(h => h.mac).join(" ") + "'"
     readonly property string modelCommand: "sh -c '\"$HOME/.local/bin/sysmon-local-model\"'"
+    readonly property string diskCommand: "sh -c '\"$HOME/.local/bin/sysmon-disks\"'"
     readonly property int topN: 6
 
     preferredRepresentation: compactRepresentation
@@ -70,7 +71,6 @@ PlasmoidItem {
     S { id: netUp; sensorId: "network/all/upload" }
     S { id: diskRead; sensorId: "disk/all/read" }
     S { id: diskWrite; sensorId: "disk/all/write" }
-    S { id: diskFree; sensorId: "disk/all/free" }
 
     readonly property real memPct: num(memTotal.value) > 0 ? 100 * num(memUsed.value) / num(memTotal.value) : 0
     readonly property real vramPct: num(vramTotal.value) > 0 ? 100 * num(vramUsed.value) / num(vramTotal.value) : 0
@@ -134,6 +134,10 @@ PlasmoidItem {
                 } catch (e) { root.kb = [] }
                 return
             }
+            if (source === root.diskCommand) {
+                try { root.disks = JSON.parse(data.stdout).disks || [] } catch (e) { root.disks = [] }
+                return
+            }
             try {
                 root.mouse = JSON.parse(data.stdout)
                 if (root.mouse.ok) { root.mouseGood = root.mouse; root.mouseGoodAt = Date.now() }
@@ -142,6 +146,11 @@ PlasmoidItem {
         }
     }
     Timer { interval: 60000; running: true; repeat: true; triggeredOnStart: true; onTriggered: exec.connectSource(root.mouseCommand) }
+    // ---- mounted disks; drives plugged in later show up by themselves ----
+    property var disks: []
+    readonly property var panelDisks: disks.filter(d => d.name !== "boot")      // boot is in the details only
+    Timer { interval: 15000; running: true; repeat: true; triggeredOnStart: true; onTriggered: exec.connectSource(root.diskCommand) }
+
     // ---- local model on the GPU (helper asks the known local ports) ------
     property var localModels: []
     Timer { interval: 15000; running: true; repeat: true; triggeredOnStart: true; onTriggered: exec.connectSource(root.modelCommand) }
@@ -280,6 +289,41 @@ PlasmoidItem {
         TopList { Layout.fillWidth: true; title: "Processes (same name added together)"; key: parent.key; rows: (root.tops.ready && key) ? root.tops[key].procs : [] }
     }
 
+    component DiskList: ColumnLayout {
+        spacing: Kirigami.Units.smallSpacing
+        Layout.alignment: Qt.AlignTop
+        Layout.preferredWidth: Kirigami.Units.gridUnit * 17
+        Kirigami.Heading { level: 4; text: "Disks" }
+        Repeater {
+            model: root.disks.length        // a count, so a refresh doesn't rebuild the rows
+            ColumnLayout {
+                id: diskRow
+                required property int index
+                readonly property var d: root.disks[index] || ({ name: "", pct: 0, used: 0, free: 0, total: 0, mount: "" })
+                Layout.fillWidth: true
+                spacing: 2
+                RowLayout {
+                    Layout.fillWidth: true
+                    PlasmaComponents.Label { text: diskRow.d.name; Layout.fillWidth: true; elide: Text.ElideRight }
+                    PlasmaComponents.Label { text: diskRow.d.pct + "%"; color: root.levelColor(diskRow.d.pct, 80, 90); font.features: { "tnum": 1 } }
+                }
+                PlasmaComponents.Label {
+                    text: root.bytes(diskRow.d.used) + " used  ·  " + root.bytes(diskRow.d.free) + " free of " + root.bytes(diskRow.d.total)
+                    opacity: 0.85; font.features: { "tnum": 1 }
+                }
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: 4; radius: 2
+                    color: Qt.alpha(Kirigami.Theme.textColor, 0.15)
+                    Rectangle {
+                        width: parent.width * Math.max(0, Math.min(1, diskRow.d.pct / 100)); height: parent.height; radius: 2
+                        color: diskRow.d.pct >= 90 ? Kirigami.Theme.negativeTextColor : diskRow.d.pct >= 80 ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.highlightColor
+                    }
+                }
+            }
+        }
+    }
+
     readonly property string cpuDetail: pct(cpuUse.value) + " of all cores" +
         (num(cpuTemp.value) > 0 ? "  ·  " + Math.round(cpuTemp.value) + " °C" : "") +
         (num(cpuFreq.value) > 0 ? "  ·  " + (cpuFreq.value / 1000).toFixed(1) + " GHz" : "") +
@@ -292,7 +336,7 @@ PlasmoidItem {
         (num(gpuTemp.value) > 0 ? "  ·  " + Math.round(gpuTemp.value) + " °C" : "") +
         (num(gpuPower.value) > 0 ? "  ·  " + Math.round(gpuPower.value) + " W" : "")
     readonly property string netDetail: "↓ " + rate(netDown.value) + "   ↑ " + rate(netUp.value) +
-        "\nDisk: read " + rate(diskRead.value) + ", write " + rate(diskWrite.value) + ", " + bytes(diskFree.value) + " free"
+        "\nDisk: read " + rate(diskRead.value) + ", write " + rate(diskWrite.value)
     readonly property string kbDetail: keyboardHalves.map((h, i) =>
         "Lictor " + h.label + " (" + h.mac.substring(0, 5) + "): " + batteryText(kbLevel(i)) + kbState(i)).join("\n") +
         "\nWhile charging, the level can read higher than the battery really is."
@@ -384,6 +428,17 @@ PlasmoidItem {
             label: "NET"; minWidth: Kirigami.Units.gridUnit * 8; value: "↓" + root.bytes(netDown.value) + " ↑" + root.bytes(netUp.value)
             Section { heading: "Network"; detail: root.netDetail; key: "net" }
         }
+        Repeater {
+            model: root.panelDisks.length
+            Chip {
+                required property int index
+                readonly property var d: root.panelDisks[index] || ({ name: "", pct: 0, free: 0 })
+                label: d.name.toUpperCase(); wantsProcesses: false
+                value: d.pct + "%  " + root.bytes(d.free) + " free"
+                fraction: d.pct / 100; valueColor: root.levelColor(d.pct, 80, 90)
+                DiskList {}
+            }
+        }
         Chip {
             label: "KB"; wantsProcesses: false
             value: root.keyboardHalves[0].label + " " + root.batteryText(root.kbLevel(0)) + (root.kbCharging(0) ? "⚡" : "") + "  " + root.keyboardHalves[1].label + " " + root.batteryText(root.kbLevel(1)) + (root.kbCharging(1) ? "⚡" : "")
@@ -414,6 +469,7 @@ PlasmoidItem {
             Section { heading: "Memory"; detail: root.memDetail; key: "mem"; fraction: root.memPct / 100 }
             Section { heading: "GPU"; detail: root.gpuDetail; key: "vram"; fraction: root.vramPct / 100 }
             Section { heading: "Network and disk"; detail: root.netDetail; key: "net" }
+            DiskList {}
             Section { heading: "Keyboard battery"; detail: root.kbDetail; key: "" }
             Section { heading: "Mouse battery"; detail: root.mouseDetail; key: "" }
             Section { heading: "Local model"; detail: root.modelDetail; key: "" }

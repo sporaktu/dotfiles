@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""Mounted disks as JSON for the com.gray.sysmon widget: name, mount, dev, total, used, free, pct.
+One entry per filesystem (btrfs subvolumes of the same disk are listed once, by their shortest mount)."""
+import json, subprocess
+out = subprocess.run(["df", "-lB1", "--output=source,fstype,size,used,avail,pcent,target"],
+                     capture_output=True, text=True, timeout=10).stdout
+seen = {}
+for line in out.splitlines()[1:]:
+    p = line.split(None, 6)
+    if len(p) < 7 or not p[0].startswith("/dev/") or p[0].startswith("/dev/loop") or p[1] in ("squashfs", "iso9660"):
+        continue
+    dev, _, size, used, free, pct, mount = p
+    if dev in seen and len(seen[dev]["mount"]) <= len(mount):
+        continue
+    name = {"/": "system", "/boot": "boot", "/boot/efi": "boot", "/efi": "boot"}.get(mount) or mount.rstrip("/").rsplit("/", 1)[-1]
+    seen[dev] = dict(name=name, mount=mount, dev=dev, total=int(size), used=int(used), free=int(free), pct=int(pct.rstrip("%") or 0))
+disks = sorted(seen.values(), key=lambda d: (d["mount"] != "/", d["name"] == "boot", d["name"]))
+print(json.dumps({"disks": disks}))
